@@ -87,6 +87,79 @@ bool parse_name(unsigned char* buf, int buf_len, int pos, char* out, int* next_p
 	}
 }
 
+// parse the questions or resource records of the dns response
+// return false if the section is invalid, otherwise return true
+bool parse_section(const char* header, bool is_question, unsigned char* buf, int buf_len, int count, int* pos) {
+	// skip empty sections
+	if (count == 0) {
+		return true;
+	}
+	printf("%s\n", header);
+
+	char name[MAX_HOST_LEN];
+	char value[MAX_HOST_LEN];
+	for (int i = 0; i < count; i++) {
+		// fail if packet ends before count is reached
+		if (*pos >= buf_len) {
+			printf("  ++ invalid section: not enough records\n");
+			return false;
+		}
+		if (!parse_name(buf, buf_len, *pos, name, pos)) {
+			return false;
+		}
+		// parse questions
+		if (is_question) {
+			// fail if missing type and class
+			if (*pos + (int)sizeof(query_header) > buf_len) {
+				printf("  ++ invalid record: truncated question\n");
+				return false;
+			}
+			query_header* qh = (query_header*)(buf + *pos);
+			printf("        %s type %d class %d\n", name, ntohs(qh->q_type), ntohs(qh->q_class));
+			*pos += (int)sizeof(query_header);
+			continue;
+		}
+		// parse resource record
+		// fail with truncated RR answer header if less than 10 bytes left
+		if (*pos + (int)sizeof(dns_answer_header) > buf_len) {
+			printf("  ++ invalid record: truncated RR answer header\n");
+			return false;
+		}
+		dns_answer_header* dah = (dns_answer_header*)(buf + *pos);
+		USHORT type = ntohs(dah->a_type);
+		u_int ttl = ntohl(dah->a_ttl);
+		int rd_len = ntohs(dah->a_length);
+		*pos += (int)sizeof(dns_answer_header);
+		// fail if RR value length goes beyond packet
+		if (*pos + rd_len > buf_len) {
+			printf("  ++ invalid record: RR value length stretches the answer beyond packet\n");
+			return false;
+		}
+		// A record, 4 byte ip address
+		if (type == DNS_A) {
+			// fail if invalid A record length, must be 4 bytes
+			if (rd_len != 4) {
+				printf("  ++ invalid record: A record length is not 4 bytes\n");
+				return false;
+			}
+			unsigned char* ip = buf + *pos;
+			printf("        %s A %d.%d.%d.%d TTL = %u\n", name, ip[0], ip[1], ip[2], ip[3], ttl);
+		}
+		// NS, CNAME, PTR record, value is a dns name
+		else if (type == DNS_NS || type == DNS_CNAME || type == DNS_PTR) {
+			const char* type_name = (type == DNS_NS) ? "NS" : (type == DNS_CNAME) ? "CNAME" : "PTR";
+			int value_end;
+			if (!parse_name(buf, buf_len, *pos, value, &value_end)) {
+				return false;
+			}
+			printf("        %s %s %s TTL = %u\n", name, type_name, value, ttl);
+		}
+		// skip other record types
+		*pos += rd_len;
+	}
+	return true;
+}
+
 // parse the raw dns response
 // return true if the response is valid, return false otherwise
 bool parse_response(unsigned char* buf, int buf_len, USHORT txid) {
@@ -120,7 +193,12 @@ bool parse_response(unsigned char* buf, int buf_len, USHORT txid) {
 		return false;
 	}
 	printf("  succeeded with Rcode = %d\n", rcode);
-	return true;
+	// parse questions, answers, authority, and additional in order
+	int pos = sizeof(fixed_dns_header);
+	return parse_section("  ------------ [questions] ----------", true, buf, buf_len, n_questions, &pos)
+		&& parse_section("  ------------ [answers] ------------", false, buf, buf_len, n_answers, &pos)
+		&& parse_section("  ------------ [authority] ----------", false, buf, buf_len, n_authority, &pos)
+		&& parse_section("  ------------ [additional] ---------", false, buf, buf_len, n_additional, &pos);
 }
 
 // send the query and receive the reply; implment retransmission logic
