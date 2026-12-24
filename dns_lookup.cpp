@@ -4,6 +4,42 @@
  */
 #include "pch.h"
 
+// parse the raw dns response
+// return true if the response is valid, return false otherwise
+bool parse_response(unsigned char* buf, int buf_len, USHORT txid) {
+	// fail if packet smaller than fixed dns header
+	if (buf_len < (int)sizeof(fixed_dns_header)) {
+		printf("  ++ invalid reply: packet smaller than fixed DNS header\n");
+		return false;
+	}
+
+	// read header fields in host byte order
+	fixed_dns_header* fdh = (fixed_dns_header*)buf;
+	USHORT id = ntohs(fdh->id);
+	USHORT flags = ntohs(fdh->flags);
+	USHORT n_questions = ntohs(fdh->questions);
+	USHORT n_answers = ntohs(fdh->answers);
+	USHORT n_authority = ntohs(fdh->authority);
+	USHORT n_additional = ntohs(fdh->additional);
+
+	printf("  TXID 0x%.4X, flags 0x%.4X, questions %d, answers %d, authority %d, additional %d\n",
+		id, flags, n_questions, n_answers, n_authority, n_additional);
+
+	// fail if TXID mismatch
+	if (id != txid) {
+		printf("  ++ invalid reply: TXID mismatch, sent 0x%.4X, received 0x%.4X\n", txid, id);
+		return false;
+	}
+	//handle rcode by checking the low 4 bits of flags
+	int rcode = flags & 0x000F;
+	if (rcode != DNS_OK) {
+		printf("  failed with Rcode = %d\n", rcode);
+		return false;
+	}
+	printf("  succeeded with Rcode = %d\n", rcode);
+	return true;
+}
+
 // send the query and receive the reply; implment retransmission logic
 // return true if there's a valid dns response
 // return false if all send attempts fail or dns reponse is invalid
@@ -55,7 +91,8 @@ bool send_and_recv(SOCKET sock, struct sockaddr_in& remote, char* buf, int pkt_s
 			printf("  ++ invalid reply: response from unexpected address\n");
 			return false;
 		}
-		return true;
+		// parse the dns response, return the validity of the parsed response
+		return parse_response((unsigned char*)resp_buf, bytes, txid);
 	}
 	return false; //all attempts failed
 }
