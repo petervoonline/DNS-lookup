@@ -4,6 +4,62 @@
  */
 #include "pch.h"
 
+// send the query and receive the reply; implment retransmission logic
+// return true if there's a valid dns response
+// return false if all send attempts fail or dns reponse is invalid
+bool send_and_recv(SOCKET sock, struct sockaddr_in& remote, char* buf, int pkt_size, USHORT txid) {
+	char resp_buf[MAX_DNS_SIZE];
+
+	// only attempt to send the UDP for MAX_ATTEMPTS number of times
+	for (int attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+		printf("Attempt %d with %d bytes... ", attempt, pkt_size);
+		clock_t start = clock();
+
+		if (sendto(sock, buf, pkt_size, 0, (struct sockaddr*)&remote, sizeof(remote)) == SOCKET_ERROR) {
+			printf("socket error %d\n", WSAGetLastError());
+			return false;
+		}
+		
+		// initialize select params, set fd_set and socket timeout
+		fd_set fd;
+		FD_ZERO(&fd);
+		FD_SET(sock, &fd);
+		struct timeval timeout;
+		timeout.tv_sec = TIMEOUT_VALUE;
+		timeout.tv_usec = 0;
+		int select_ret = select(0, &fd, NULL, NULL, &timeout);
+
+		//retransmit if timeout
+		if (select_ret == 0) {
+			printf("timeout in %d ms\n", (int)((clock() - start) * 1000 / CLOCKS_PER_SEC));
+			continue;
+		}
+		//fail if run into sokcet error
+		if (select_ret == SOCKET_ERROR) {
+			printf("socket error %d\n", WSAGetLastError());
+			return false;
+		}
+
+		// receive the dns response, only one recevie needed for udp
+		struct sockaddr_in response;
+		int response_len = sizeof(response);
+		int bytes = recvfrom(sock, resp_buf, MAX_DNS_SIZE, 0, (struct sockaddr*) &response, &response_len);
+		if (bytes == SOCKET_ERROR) { // fail if recevei failed
+			printf("socket error %d\n", WSAGetLastError());
+			return false;
+		}
+		printf("response in %d ms with %d bytes\n", (int)((clock() - start) * 1000 / CLOCKS_PER_SEC), bytes);
+
+		// reject packets not from the server
+		if (response.sin_addr.s_addr != remote.sin_addr.s_addr || response.sin_port != remote.sin_port) {
+			printf("  ++ invalid reply: response from unexpected address\n");
+			return false;
+		}
+		return true;
+	}
+	return false; //all attempts failed
+}
+
 // build the question for the dns packet buffer, return the question size
 int make_dns_question(char* buf, const char* host) {
 	int cur_pos = 0;
@@ -75,7 +131,36 @@ bool dns_lookup(const char* target, const char * dns_server) {
 	if (q_ret == -1) {
 		return false;
 	}
-	return true;
+
+	// open udp socket with protocol 0
+	SOCKET sock = socket(AF_INET, SOCK_DGRAM, 0);
+	if (sock == INVALID_SOCKET) {
+		printf("Failed to establish socket with %d\n", WSAGetLastError());
+		return false;
+	}
+
+	//bind a return port and local address to the socket
+	struct sockaddr_in local;
+	memset(&local, 0, sizeof(local));
+	local.sin_family = AF_INET;
+	local.sin_addr.s_addr = INADDR_ANY; // allow recevei on all system interfaces
+	local.sin_port = htons(0); // let system choose free port 
+	if (bind(sock, (struct sockaddr*) &local, sizeof(local)) == SOCKET_ERROR) {
+		printf("Failed to bind socket with %d\n", WSAGetLastError());
+		closesocket(sock);
+		return false;
+	}
+
+	// address of the DNS server, port 53
+	struct sockaddr_in remote;
+	memset(&remote, 0, sizeof(remote));
+	remote.sin_family = AF_INET;
+	remote.sin_addr.s_addr = inet_addr(dns_server); //server ip
+	remote.sin_port = htons(53); // dns port on srever
+	
+	bool resp = send_and_recv(sock, remote, packet_buf, pkt_size, txid);
+	closesocket(sock);
+	return resp;
 }
 
 int main(int argc, char* argv[]) {
