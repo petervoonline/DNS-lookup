@@ -4,6 +4,89 @@
  */
 #include "pch.h"
 
+// parse uncompressed and compressed dns names
+// return false if the name is invalid, otherwiser return true
+bool parse_name(unsigned char* buf, int buf_len, int pos, char* out, int* next_pos) {
+	bool visited[MAX_DNS_SIZE] = { false };	// jump targets already visited, for loop detection
+	bool jumped = false;
+	int out_len = 0;
+
+	// fail if name starts past the end of the packet
+	if (pos >= buf_len) {
+		printf("  ++ invalid record: truncated name\n");
+		return false;
+	}
+	visited[pos] = true;
+
+	while (true) {
+		// fail if the packket ends before the 0 byte
+		if (pos >= buf_len) {
+			printf("  ++ invalid record: truncated name\n");
+			return false;
+		}
+		unsigned char len = buf[pos];
+
+		// compression pointer, offset is the lower 14 bits
+		if (len >= 0xC0) {
+			// fail fi the pointer is missing second byte
+			if (pos + 1 >= buf_len) {
+				printf("  ++ invalid record: truncated jump offset\n");
+				return false;
+			}
+			int offset = ((len & 0x3F) << 8) | buf[pos + 1];
+			// fail if name jump into fixed dns header
+			if (offset < (int)sizeof(fixed_dns_header)) {
+				printf("  ++ invalid record: jump into fixed DNS header\n");
+				return false;
+			}
+			// fail if name jump beyond packet boundary
+			if (offset >= buf_len) {
+				printf("  ++ invalid record: jump beyond packet boundary\n");
+				return false;
+			}
+			// fail with jump loop if  name is already visited
+			if (visited[offset]) {
+				printf("  ++ invalid record: jump loop\n");
+				return false;
+			}
+			visited[offset] = true;
+
+			// record resumes after the first pointer
+			if (!jumped) {
+				*next_pos = pos + 2;
+				jumped = true;
+			}
+			pos = offset;
+			continue;
+		}
+
+		if (len == 0) {
+			if (!jumped) {
+				*next_pos = pos + 1;
+			}
+			out[out_len] = '\0';
+			return true;
+		}
+
+		// fail if label longer than the bytes left
+		if (pos + 1 + len > buf_len) {
+			printf("  ++ invalid record: truncated name\n");
+			return false;
+		}
+		// fail if name exceeds max length
+		if (out_len + len + 2 > MAX_HOST_LEN) {
+			printf("  ++ invalid record: name exceeds maximum length\n");
+			return false;
+		}
+		if (out_len > 0) {
+			out[out_len++] = '.';
+		}
+		memcpy(out + out_len, buf + pos + 1, len);
+		out_len += len;
+		pos += 1 + len;
+	}
+}
+
 // parse the raw dns response
 // return true if the response is valid, return false otherwise
 bool parse_response(unsigned char* buf, int buf_len, USHORT txid) {
